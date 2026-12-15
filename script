@@ -14804,6 +14804,62 @@ if guiRoot then
 			table.insert(Runtime.Connections, item)
 			return item
 		end
+		-- Neste build os estados do jogo (Inventory, Equipped, EmoteController.Emotes) são FUNÇÕES
+		-- (state() lê, state(valor) escreve), não tabelas com :get/:set. Estes helpers aceitam os dois formatos.
+		function Runtime.WrapState(state)
+			local kind = type(state)
+			if kind == "table" then
+				return state
+			end
+			if kind ~= "function" then
+				return nil
+			end
+			local function looksInvalid(data)
+				if type(data) ~= "table" then
+					return true
+				end
+				for _, entry in pairs(data) do
+					if type(entry) == "function" then
+						return true
+					end
+				end
+				return false
+			end
+			return {
+				get = function(_)
+					local ok, data = pcall(state)
+					if ok and not looksInvalid(data) then
+						return data
+					end
+					return nil
+				end,
+				set = function(_, value)
+					if looksInvalid(value) then
+						return false
+					end
+					return (pcall(state, value))
+				end,
+			}
+		end
+		function Runtime.SetEmoteState(controller, emotes)
+			if not controller or type(emotes) ~= "table" then
+				return false
+			end
+			local state = controller.Emotes
+			if type(state) == "function" then
+				local okRead, current = pcall(state)
+				if not okRead or type(current) ~= "table" then
+					return false
+				end
+				return (pcall(state, emotes))
+			end
+			if type(state) == "table" and type(state.set) == "function" then
+				return (pcall(function()
+					state:set(emotes)
+				end))
+			end
+			return false
+		end
 		local Knit = nil
 		local Item = nil
 		local Physics = nil
@@ -15015,6 +15071,8 @@ if guiRoot then
 						InventoryController.Equipped = UnlockState.EquippedState
 					end)
 				end
+				UnlockState.InventoryState = Runtime.WrapState(UnlockState.InventoryState)
+				UnlockState.EquippedState = Runtime.WrapState(UnlockState.EquippedState)
 				if UnlockState.InventoryState then
 					local list = SafeStateGet(UnlockState.InventoryState)
 					UnlockState.OriginalInventory = type(list) == "table" and table.clone(list) or {}
@@ -15068,11 +15126,7 @@ if guiRoot then
 											emotes[value or 1] = ball
 										end
 										equipped.Emotes = emotes
-										if EmoteController and EmoteController.Emotes and type(EmoteController.Emotes.set) == "function" then
-											pcall(function()
-												EmoteController.Emotes:set(emotes)
-											end)
-										end
+										Runtime.SetEmoteState(EmoteController, emotes)
 									end
 									SafeStateSet(UnlockState.EquippedState, equipped)
 									if Runtime.MarkAutoSaveDirty then
@@ -15275,12 +15329,8 @@ if guiRoot then
 				end
 				if flag then
 					map2.Emotes = Emotes
-					if EmoteController and EmoteController.Emotes and type(EmoteController.Emotes.set) == "function" then
-						task.defer(function()
-							pcall(function()
-								EmoteController.Emotes:set(Emotes)
-							end)
-						end)
+					if EmoteController then
+						task.defer(Runtime.SetEmoteState, EmoteController, Emotes)
 					end
 				end
 			end
@@ -17390,12 +17440,13 @@ if guiRoot then
 					addStatic(seg, C(x, 7.95 + 0.04 * i * i, z, 0, -math.asin(x / R), math.atan(0.4 * i)))
 				end
 
-				-- ===== pernas finas cruzadas e pés descalços =====
+				-- ===== pernas finas, retas e paralelas, e pés descalços (antes estavam cruzadas) =====
+				-- LEG_SPREAD = distância de cada perna ao centro do tronco (raio do tronco = 1.55)
+				local LEG_SPREAD = 0.75
 				for _, sx in ipairs({-1, 1}) do
-					local tilt = -sx * math.rad(11)
 					local leg = cyl("Leg", 4.4, 0.42, limbC, Enum.Material.Wood)
-					addStatic(leg, C(sx * 0.125, 2.3, -sx * 0.1, 0, 0, tilt + VERT))
-					local fx, fz = -sx * 0.3, -sx * 0.1
+					addStatic(leg, C(sx * LEG_SPREAD, 2.3, 0, 0, 0, VERT))
+					local fx, fz = sx * LEG_SPREAD, 0
 					local foot = ball("Foot", 0.7, 0.34, 1.35, limbC, Enum.Material.Wood)
 					addStatic(foot, C(fx, 0.2, fz - 0.4))
 					for ti = 1, 4 do
@@ -19918,6 +19969,24 @@ if guiRoot then
 			end
 		end
 		NameChanger.Toggle(true)
+		-- Abre a tela do Inventory pelo gerenciador de telas do jogo (cria Interface.Lobby.Inventory se ainda não existir)
+		function Runtime.PrimeInventoryScreen()
+			local ok, err = pcall(function()
+				local App = require(ReplicatedFirst.UI.App)
+				local upvalues = debug.getupvalues(App._mountLayer)
+				local manager = upvalues and upvalues[1]
+				local screen = manager and manager._Screens and manager._Screens.Inventory
+				assert(manager and type(manager.select) == "function", "UI screen manager não encontrado")
+				assert(screen, "tela Inventory não registrada")
+				manager.select(screen)
+				task.wait()
+				manager.select(screen, {IsToggle = true})
+			end)
+			if not ok then
+				warn("[SWVEN/Inventory] Não foi possível abrir/fechar a tela: " .. tostring(err))
+			end
+		end
+		task.spawn(Runtime.PrimeInventoryScreen)
 		function Runtime.ToggleInventoryVisibility(arg)
 			local PlayerGui = LocalPlayer:FindFirstChild("PlayerGui")
 			local Interface = PlayerGui and PlayerGui:FindFirstChild("Interface")
@@ -33012,7 +33081,8 @@ local function DefineTween(key, arg2, arg3)
 			else
 				warn("[SWVEN/UI] interface module failed to load: " .. tostring(result))
 			end
-			pcall(function()
+			do
+			local okV3, errV3 = pcall(function()
 				local SWVEN_V3_PS = {}
 				local SWVEN_V3_CT = {}
 				local SWVEN_V3_JR = {}
@@ -34699,6 +34769,9 @@ local function DefineTween(key, arg2, arg3)
 						return
 					end
 				end)
+				do
+				local okJR, errJR = pcall(function()
+				getgenv().SWVEN_V3_JR = SWVEN_V3_JR
 				local Equip = nil
 				local list = {}
 				local map4 = {}
@@ -34712,7 +34785,7 @@ local function DefineTween(key, arg2, arg3)
 							InventoryController.Inventory = Inventory
 						end)
 					end
-					return Inventory
+					return Runtime.WrapState(Inventory)
 				end
 				local function GetEquipped()
 					local Equipped = InventoryController and InventoryController.Equipped
@@ -34722,7 +34795,7 @@ local function DefineTween(key, arg2, arg3)
 							InventoryController.Equipped = Equipped
 						end)
 					end
-					return Equipped
+					return Runtime.WrapState(Equipped)
 				end
 				local function GetAllJerseys()
 					local list = {}
@@ -34915,13 +34988,13 @@ local function DefineTween(key, arg2, arg3)
 				end
 				local inventory = GetInventory()
 				if inventory then
-					local list2 = inventory:get()
-					tbl2 = type(list2) == "table" and table.clone(list2) or {}
+					local okInv, list2 = pcall(inventory.get, inventory)
+					tbl2 = okInv and type(list2) == "table" and table.clone(list2) or {}
 				end
 				local equipped = GetEquipped()
 				if equipped then
-					local list3 = equipped:get()
-					tbl3 = type(list3) == "table" and table.clone(list3) or {}
+					local okEq, list3 = pcall(equipped.get, equipped)
+					tbl3 = okEq and type(list3) == "table" and table.clone(list3) or {}
 				end
 				local function EnsureJerseyWatchers()
 					if conn2 then
@@ -35077,6 +35150,11 @@ local function DefineTween(key, arg2, arg3)
 				if Config.UnlockEnabled then
 					task.defer(SWVEN_V3_JR.UnlockAll)
 				end
+				end)
+				if not okJR then
+					warn("[SWVEN/Jerseys] falha ao preparar os uniformes: " .. tostring(errJR))
+				end
+				end
 				function SWVEN_V3_FM.TriggerRevert()
 					local UpdateKeybindRemote2 = UpdateKeybind or UpdateKeybindRemote
 					if UpdateKeybindRemote2 then
@@ -35154,6 +35232,10 @@ local function DefineTween(key, arg2, arg3)
 				getgenv().SWVEN_V3_CT = SWVEN_V3_CT
 				InstallHitboxHook()
 			end)
+			if not okV3 then
+				warn("[SWVEN/V3] uniformes/Perfect Set/Counter não carregaram: " .. tostring(errV3))
+			end
+			end
 			local ok3, result2 = pcall(function()
 				local SWVEN_AIM = {Stopped = false}
 				getgenv().SWVEN_AIM = SWVEN_AIM
